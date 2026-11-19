@@ -79,8 +79,12 @@ A quick summary of the necessary steps:
 
 5. Start the webserver:
 
-        ../nominatim-venv/bin/pip install uvicorn falcon
-        ../nominatim-venv/bin/nominatim serve
+        ./setup.sh
+
+        From the repository root. It installs the serve dependencies (uvicorn, falcon)
+        if missing and starts the server on http://127.0.0.1:8088 for the
+        `nominatim-project` directory. Use `./stop.sh` to stop a background instance,
+        `./setup.sh status` to check it, and `./update.sh` to pull updates and restart.
 
 
 License
