@@ -1,0 +1,17 @@
+# 配合 docker/Dockerfile：构建上下文只保留装 wheel 需要的代码与资源。
+.git
+.github
+.vscode
+.mypy_cache
+.pytest_cache
+nominatim-venv*
+nominatim-project
+test
+docs
+man
+vagrant
+Vagrantfile
+munin
+packaging/*/build
+**/__pycache__
+**/*.pyc

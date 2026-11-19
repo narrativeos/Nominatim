@@ -86,6 +86,11 @@ A quick summary of the necessary steps:
         `nominatim-project` directory. Use `./stop.sh` to stop a background instance,
         `./setup.sh status` to check it, and `./update.sh` to pull updates and restart.
 
+        To run the server in a Docker container built from this checkout instead,
+        use `./setup.sh docker` (background; the container connects to the database
+        from `nominatim-project/.env` via `host.docker.internal`). Stop it with
+        `./stop.sh`; `./update.sh` rebuilds the image and restarts it.
+
 
 License
 =======
