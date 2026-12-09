@@ -11,9 +11,10 @@ dev = [
 ]
 
 test = [
-    "pytest<9.2",
+    "pytest",
     "pytest-asyncio",
     "pytest-bdd",
+    "pytest-xdist",
     "aiosqlite",
     "osmium",
 ]

@@ -272,11 +272,6 @@ CREATE OR REPLACE FUNCTION find_linked_place(bnd placex)
   RETURNS placex
   AS $$
 DECLARE
-{% if db.middle_db_format == '1' %}
-  relation_members TEXT[];
-{% else %}
-  relation_members JSONB;
-{% endif %}
   rel_member RECORD;
   linked_placex placex%ROWTYPE;
   bnd_name TEXT;
@@ -289,28 +284,20 @@ BEGIN
   END IF;
 
   IF bnd.osm_type = 'R' THEN
-    -- see if we have any special relation members
-    SELECT members FROM planet_osm_rels WHERE id = bnd.osm_id INTO relation_members;
-    {% if debug %}RAISE WARNING 'Got relation members';{% endif %}
-
-    -- Search for relation members with role 'lable'.
-    IF relation_members IS NOT NULL THEN
-      FOR rel_member IN
-        SELECT get_rel_node_members(relation_members, ARRAY['label']) as member
+    FOR rel_member IN
+      SELECT i.node_id
+      FROM (SELECT node_id FROM place_label_members WHERE relation_id = bnd.osm_id) i
+      WHERE NOT EXISTS (SELECT * FROM place_label_members p
+                        WHERE p.relation_id != bnd.osm_id AND p.node_id = i.node_id)
+    LOOP
+      FOR linked_placex IN
+        SELECT * from placex
+        WHERE osm_type = 'N' and osm_id = rel_member.node_id and class = 'place'
       LOOP
-        {% if debug %}RAISE WARNING 'Found label member %', rel_member.member;{% endif %}
-
-        FOR linked_placex IN
-          SELECT * from placex
-          WHERE osm_type = 'N' and osm_id = rel_member.member
-            and categories <@ 'osm.place'
-        LOOP
-          {% if debug %}RAISE WARNING 'Linked label member';{% endif %}
-          RETURN linked_placex;
-        END LOOP;
-
+        {% if debug %}RAISE WARNING 'Linked label member';{% endif %}
+        RETURN linked_placex;
       END LOOP;
-    END IF;
+    END LOOP;
   END IF;
 
   IF bnd.name ? 'name' THEN
@@ -323,7 +310,7 @@ BEGIN
   IF bnd.extratags ? 'wikidata' THEN
     FOR linked_placex IN
       SELECT * FROM placex
-      WHERE placex.categories <@ 'osm.place' AND placex.osm_type = 'N'
+      WHERE placex.class = 'place' AND placex.osm_type = 'N'
         AND placex.extratags ? 'wikidata' -- needed to select right index
         AND placex.extratags->'wikidata' = bnd.extratags->'wikidata'
         AND (placex.linked_place_id is null or placex.linked_place_id = bnd.place_id)
@@ -336,17 +323,15 @@ BEGIN
     END LOOP;
   END IF;
 
-  -- If categories contain a place tag, look for linked nodes by their place type.
+  -- If extratags contain a place tag, look for linked nodes by their place type.
   -- Area and node still have to have the same name.
   IF bnd_name is not null THEN
-    bnd_place_type := bnd.categories ?<@ 'osm.place';
-    IF bnd_place_type is not null THEN
+    IF bnd.extratags ? 'place' THEN
       FOR linked_placex IN
         SELECT * FROM placex
         WHERE (position(lower(name->'name') in bnd_name) > 0
                OR position(bnd_name in lower(name->'name')) > 0)
-          AND placex.categories <@ 'osm.place' -- needed to select the right index
-          AND placex.categories <@ bnd_place_type
+          AND placex.class = 'place' AND placex.type = bnd.extratags->'place'
           AND placex.osm_type = 'N'
           AND (placex.linked_place_id is null or placex.linked_place_id = bnd.place_id)
           AND placex.rank_search < 26
@@ -367,13 +352,12 @@ BEGIN
       SELECT placex.* from placex
       WHERE lower(name->'name') = bnd_name
         AND ((bnd.rank_address > 0
-              and bnd.rank_address = (compute_place_rank(placex.country_code,
-                                                         'N', placex.categories,
-                                                         15::SMALLINT,
-                                                         false, placex.postcode)).address_rank)
+              and bnd.rank_address = (compute_place_rank(placex.country_code, 'N',
+                                                         placex.class, placex.type,
+                                                         15::SMALLINT, false)).address_rank)
              OR (bnd.rank_address = 0 and placex.rank_search = bnd.rank_search))
         AND placex.osm_type = 'N'
-        AND placex.categories <@ 'osm.place'
+        AND placex.class = 'place'
         AND (placex.linked_place_id is null or placex.linked_place_id = bnd.place_id)
         AND placex.rank_search < 26 -- needed to select the right index
         AND (placex.extratags->'wikidata' is null OR bnd.extratags->'wikidata' is null
@@ -699,21 +683,12 @@ BEGIN
   ELSE
     is_area := ST_GeometryType(NEW.geometry) IN ('ST_Polygon','ST_MultiPolygon');
 
-    IF NOT is_rankable_place(NEW.osm_type, NEW.categories, NEW.admin_level,
-                             NEW.name, NEW.extratags, is_area)
-    THEN
-        RETURN NULL;
-    END IF;
-
     SELECT * INTO NEW.rank_search, NEW.rank_address
       FROM compute_place_rank(NEW.country_code,
                               CASE WHEN is_area THEN 'A' ELSE NEW.osm_type END,
-                              drop_unwanted_categories(NEW.categories, NEW.osm_type,
-                                                       NEW.admin_level, NEW.name,
-                                                       NEW.extratags, is_area),
+                              NEW.class, NEW.type,
                               NEW.admin_level,
-                              (NEW.extratags->'capital') = 'yes',
-                              NEW.address->'postcode');
+                              (NEW.extratags->'capital') = 'yes');
     -- a country code make no sense below rank 4 (country)
     IF NEW.rank_search < 4 THEN
       NEW.country_code := NULL;
@@ -787,24 +762,6 @@ BEGIN
 
   NEW.indexed_date = now();
 
-  -- Lazy backfill: derive categories from class/type when empty.
-  -- Matches Lua sanitize_label(): hyphens -> underscores, invalid chars -> 'yes'.
-  -- Invalid class falls back to 'place' (gives osm.place.yes) per PG < 16 compat.
-  IF array_length(NEW.categories, 1) IS NULL AND NOT (NEW.class = 'place' AND NEW.type = 'house') THEN
-    NEW.categories := ARRAY[(
-      'osm.'
-      || CASE WHEN NEW.class !~ '^[A-Za-z0-9_-]+$'
-              THEN 'place'
-              ELSE replace(NEW.class, '-', '_')
-         END
-      || '.'
-      || CASE WHEN NEW.type = '' OR NEW.type !~ '^[A-Za-z0-9_-]+$'
-              THEN 'yes'
-              ELSE replace(NEW.type, '-', '_')
-         END
-    )::ltree];
-  END IF;
-
   IF OLD.indexed_status > 1 THEN
     {% if 'search_name' in db.tables %}
       DELETE from search_name WHERE place_id = NEW.place_id;
@@ -838,7 +795,7 @@ BEGIN
 
 
   -- Record the entrance node locations
-  IF NEW.osm_type = 'W' and (NEW.rank_search > 27 or NEW.categories <@ 'osm.landuse' or NEW.categories <@ 'osm.leisure') THEN
+  IF NEW.osm_type = 'W' and (NEW.rank_search > 27 or NEW.class IN ('landuse', 'leisure')) THEN
     PERFORM place_update_entrances(NEW.place_id, NEW.osm_id);
   END IF;
 
@@ -868,12 +825,9 @@ BEGIN
   SELECT * INTO NEW.rank_search, NEW.rank_address
     FROM compute_place_rank(NEW.country_code,
                             CASE WHEN is_area THEN 'A' ELSE NEW.osm_type END,
-                            drop_unwanted_categories(NEW.categories, NEW.osm_type,
-                                                     NEW.admin_level, NEW.name,
-                                                     NEW.extratags, is_area),
+                            NEW.class, NEW.type,
                             NEW.admin_level,
-                            (NEW.extratags->'capital') = 'yes',
-                            NEW.address->'postcode');
+                            (NEW.extratags->'capital') = 'yes');
   -- Short-cut out for linked places. Note that this must happen after the
   -- address rank has been recomputed. The linking might nullify a shift in
   -- address rank.
@@ -884,7 +838,7 @@ BEGIN
   END IF;
 
   -- We must always increase the address level relative to the admin boundary.
-  IF NEW.categories <@ 'osm.boundary.administrative'
+  IF NEW.class = 'boundary' and NEW.type = 'administrative'
      and NEW.osm_type = 'R' and NEW.rank_address > 0
   THEN
     -- First, check that admin boundaries do not overtake each other rank-wise.
@@ -896,7 +850,7 @@ BEGIN
                    THEN ST_Equals(geometry, NEW.geometry)
                    ELSE false END) as is_same
       FROM placex
-      WHERE osm_type = 'R' and categories <@ 'osm.boundary.administrative'
+      WHERE osm_type = 'R' and class = 'boundary' and type = 'administrative'
             and admin_level < NEW.admin_level and admin_level > 3
             and rank_address between 1 and 25 -- for index selection
             and ST_GeometryType(geometry) in ('ST_Polygon','ST_MultiPolygon') -- for index selection
@@ -925,9 +879,9 @@ BEGIN
         FOR location IN
           SELECT rank_address
           FROM placex,
-               LATERAL compute_place_rank(country_code, 'A', categories,
-                                          admin_level, False, null) prank
-          WHERE categories <@ 'osm.place' and rank_address between 1 and 23
+               LATERAL compute_place_rank(country_code, 'A', class, type,
+                                          admin_level, False) prank
+          WHERE class = 'place' and rank_address between 1 and 23
                 and prank.address_rank >= NEW.rank_address
                 and ST_GeometryType(geometry) in ('ST_Polygon','ST_MultiPolygon') -- select right index
                 and ST_Contains(geometry, NEW.geometry)
@@ -937,7 +891,7 @@ BEGIN
           NEW.rank_address := location.rank_address + 2;
         END LOOP;
     END IF;
-  ELSEIF NEW.categories <@ 'osm.place'
+  ELSEIF NEW.class = 'place'
          and ST_GeometryType(NEW.geometry) in ('ST_Polygon', 'ST_MultiPolygon')
          and NEW.rank_address between 16 and 23
   THEN
@@ -946,8 +900,8 @@ BEGIN
     FOR location IN
           SELECT rank_address
           FROM placex,
-               LATERAL compute_place_rank(country_code, 'A', categories,
-                                          admin_level, False, null) prank
+               LATERAL compute_place_rank(country_code, 'A', class, type,
+                                          admin_level, False) prank
           WHERE prank.address_rank < 24
                 and rank_address between 1 and 25 -- select right index
                 and ST_GeometryType(geometry) in ('ST_Polygon','ST_MultiPolygon') -- select right index
@@ -958,7 +912,7 @@ BEGIN
         LOOP
           NEW.rank_address := location.rank_address + 2;
         END LOOP;
-  ELSEIF NEW.categories <@ 'osm.place' and NEW.osm_type = 'N'
+  ELSEIF NEW.class = 'place' and NEW.osm_type = 'N'
          and NEW.rank_address between 16 and 23
   THEN
     -- If a place node is contained in an admin or place boundary with the same
@@ -967,13 +921,13 @@ BEGIN
     FOR location IN
         SELECT rank_address
         FROM placex,
-             LATERAL compute_place_rank(country_code, 'A', categories,
-                                        admin_level, False, null) prank
+             LATERAL compute_place_rank(country_code, 'A', class, type,
+                                        admin_level, False) prank
         WHERE osm_type = 'R'
               and rank_address between 1 and 25 -- select right index
               and ST_GeometryType(geometry) in ('ST_Polygon','ST_MultiPolygon') -- select right index
-              and ((categories <@ 'osm.place' and prank.address_rank = NEW.rank_address)
-                   or (categories <@ 'osm.boundary' and rank_address = NEW.rank_address))
+              and ((class = 'place' and prank.address_rank = NEW.rank_address)
+                   or (class = 'boundary' and rank_address = NEW.rank_address))
               and geometry && NEW.centroid and _ST_Covers(geometry, NEW.centroid)
         LIMIT 1
     LOOP
@@ -987,7 +941,7 @@ BEGIN
   NEW.postcode := null;
 
   -- Waterway ways are linked when they are part of a relation and have the same category.
-  IF NEW.osm_type = 'R' and NEW.categories <@ 'osm.waterway'
+  IF NEW.osm_type = 'R' and NEW.class = 'waterway'
      and NEW.rank_search < 26
      and ST_GeometryType(NEW.geometry) in ('ST_LineString', 'ST_MultiLineString') THEN
 {% if db.middle_db_format == '1' %}
@@ -998,8 +952,8 @@ BEGIN
                 {% if debug %}RAISE WARNING 'waterway parent %, child %/%', NEW.osm_id, i, relation_members[i];{% endif %}
                 FOR linked_node_id IN SELECT place_id FROM placex
                   WHERE osm_type = 'W' and osm_id = substring(relation_members[i],2,200)::bigint
-                  and categories ~ 'osm.waterway.river|stream|canal|drain|ditch'::lquery
-                  and ( relation_members[i+1] != 'side_stream' or NEW.name->'name' = name->'name')
+                  and class = 'waterway' and type IN ('river', 'stream', 'canal', 'drain', 'ditch')
+                  and (relation_members[i+1] != 'side_stream' or NEW.name->'name' = name->'name')
                 LOOP
                   UPDATE placex SET linked_place_id = NEW.place_id WHERE place_id = linked_node_id;
                   {% if 'search_name' in db.tables %}
@@ -1023,7 +977,7 @@ BEGIN
         FOR linked_node_id IN
           SELECT place_id FROM placex
           WHERE osm_type = 'W' and osm_id = (relation_member->>'ref')::bigint
-                and categories ~ 'osm.waterway.river|stream|canal|drain|ditch'::lquery
+                and class = 'waterway' and type IN ('river', 'stream', 'canal', 'drain', 'ditch')
                 and (relation_member->>'role' != 'side_stream' or NEW.name->'name' = name->'name')
         LOOP
           UPDATE placex SET linked_place_id = NEW.place_id WHERE place_id = linked_node_id;
@@ -1121,8 +1075,8 @@ BEGIN
     -- have been shifted to accommodate surrounding boundaries.
     SELECT place_id, osm_id, class, type, extratags, rank_search,
            centroid, geometry, categories,
-           (compute_place_rank(country_code, osm_type, categories, admin_level,
-                              (extratags->'capital') = 'yes', null)).*
+           (compute_place_rank(country_code, osm_type, class, type, admin_level,
+                              (extratags->'capital') = 'yes')).*
       INTO location
       FROM placex WHERE place_id = linked_place;
 
@@ -1168,12 +1122,11 @@ BEGIN
     -- No linked place? As a last resort check if the boundary is tagged with
     -- a place type and adapt the rank address.
     IF NEW.rank_address between 4 and 25 THEN
-      bnd_place_type := NEW.categories ?<@ 'osm.place';
-      IF bnd_place_type is not null THEN
+      IF NEW.extratags ? 'place' THEN
         SELECT address_rank INTO place_address_level
-          FROM compute_place_rank(NEW.country_code, 'A',
-                                  ARRAY[bnd_place_type],
-                                  0::SMALLINT, False, null);
+          FROM compute_place_rank(NEW.country_code, 'N',
+                                  'place', NEW.extratags->'place',
+                                  0::SMALLINT, False);
         IF place_address_level > parent_address_level and
            place_address_level < 26 THEN
           NEW.rank_address := place_address_level;
@@ -1191,7 +1144,7 @@ BEGIN
   END IF;
   {% endif %}
   IF NEW.admin_level = 2
-     AND NEW.categories <@ 'osm.boundary.administrative'
+     AND NEW.class = 'boundary' and NEW.type = 'administrative'
      AND NEW.country_code IS NOT NULL AND NEW.osm_type = 'R'
   THEN
     -- Update the list of country names.
@@ -1227,7 +1180,7 @@ BEGIN
     -- Rank 0 features may also span multiple administrative areas (e.g. lakes)
     -- so use the geometry here too. Just make sure the areas don't become too
     -- large.
-    IF NEW.categories <@ 'osm.natural' or max_rank > 10 THEN
+    IF NEW.class = 'natural' or max_rank > 10 THEN
       geom := NEW.geometry;
     END IF;
   ELSEIF NEW.rank_address > 25 THEN
@@ -1258,7 +1211,7 @@ BEGIN
       {% if debug %}RAISE WARNING 'added to location (full)';{% endif %}
     END IF;
 
-    IF NEW.rank_search between 26 and 27 and NEW.categories <@ 'osm.highway' THEN
+    IF NEW.rank_address between 26 and 27 THEN
       result := insertLocationRoad(NEW.partition, NEW.place_id, NEW.country_code, NEW.geometry);
       {% if debug %}RAISE WARNING 'insert into road location table (full)';{% endif %}
     END IF;

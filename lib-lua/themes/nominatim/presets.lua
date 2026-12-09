@@ -20,7 +20,7 @@ end
 
 -- Customized main tag filter functions
 
-local EXCLUDED_FOOTWAYS = { sidewalk = 1, crossing = 1, link = 1, traffic_aisle }
+local EXCLUDED_FOOTWAYS = { sidewalk = 1, crossing = 1, link = 1, traffic_aisle = 1}
 
 local function filter_footways(place)
     if place.has_name then
@@ -80,12 +80,61 @@ local function lock_transform(place)
     return false
 end
 
+local function admin_boundary(place)
+    if place.has_name
+        and (place.object.type == 'relation'
+             or (place.admin_level >= 8 and place.admin_level < 15))
+        and place:is_area() then
+        if place.object.tags.place ~= nil then
+            place.extratags.place = place.object.tags.place
+        end
+       return place
+    end
+
+    return false
+end
+
+local function named_area(place)
+    if place.has_name and place:is_area() then
+        return place
+    end
+    return false
+end
+
+local function named_rapids(place)
+    local prefix = 'rapids:name'
+    local names = {}
+    local intags = {}
+    for namek, namev in pairs(place.intags) do
+        if namek:sub(1, 11) == prefix
+           and (#namek == 11 or namek:sub(12, 12) == ':') then
+            names[namek:sub(8)] = namev
+        else
+          intags[namek] = namev
+        end
+    end
+
+    if next(names) ~= nil then
+        local extra = {}
+        extra.rapids = place.object.tags.rapids
+        return place:clone{main_tags={rapids = 'yes'}, names=names, intags=intags, extratags=extra}
+    end
+end
+
+local function public_only(place)
+    local access = place.object.tags.access
+    if access == nil or (access ~= 'no' and access ~= 'private') then
+        return place
+    end
+    return false
+end
+
 -- Main tag definition
 
 module.MAIN_TAGS = {}
 
 module.MAIN_TAGS.admin = {
-    boundary = {administrative = 'named'},
+    boundary = {administrative = admin_boundary},
     landuse = {residential = 'fallback',
                farm = 'fallback',
                farmyard = 'fallback',
@@ -110,22 +159,27 @@ module.MAIN_TAGS.admin = {
              isolated_dwelling = 'always',
              farm = 'always',
              city_block = 'always',
+             plot = 'named',
              locality = 'always'}
 }
 
 module.MAIN_TAGS.all_boundaries = {
-    boundary = {'named',
+    boundary = {named_area,
+                administrative = admin_boundary,
                 place = 'delete',
                 land_area = 'delete',
                 protected_area = 'fallback',
                 postal_code = 'postcode_area'},
     landuse = 'fallback',
-    place = 'always'
+    place = {'always',
+             plot = 'named',
+             cadastral_community = 'extra'}
 }
 
 module.MAIN_TAGS.natural = {
     waterway = {'named',
-                riverbank = 'delete'},
+                riverbank = 'delete',
+                rapids = 'delete'},
     natural = {'named',
                yes = 'delete',
                no = 'delete',
@@ -143,7 +197,8 @@ module.MAIN_TAGS.natural = {
              fish_pass = 'never',
              yes = 'delete',
              intermittent = 'delete',
-             tidal = 'delete'
+             tidal = 'delete',
+             rapids = 'delete'
              }
 }
 
@@ -157,6 +212,7 @@ module.MAIN_TAGS_POIS = function (group)
                no = group},
     amenity = {'always',
                no = group,
+               parking = public_only,
                parking_space = group,
                parking_entrance = group,
                waste_disposal = group,
@@ -230,6 +286,8 @@ module.MAIN_TAGS_POIS = function (group)
                switch = group,
                signal = group,
                buffer_stop = group},
+    rapids = {named_rapids,
+              no = group},
     shop = {'always',
             no = group},
     tourism = {'always',
@@ -254,7 +312,7 @@ module.MAIN_TAGS_STREETS.default = {
                residential = 'always',
                road = 'always',
                living_street = 'always',
-               pedestrian = 'always',
+               pedestrian = 'named',
                service = 'named',
                cycleway = 'named',
                path = 'named',
